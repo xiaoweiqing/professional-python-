@@ -1,0 +1,430 @@
+// ==UserScript==
+// @name         BOSS直-AI标注 (v1.4 调试增强版)
+// @namespace    http://tampermonkey.net/
+// @version      1.4
+// @description  【调试增强版】增加详细的控制台日志，用于排查“未分析”的显示问题。
+// @author       Your Name & AI Assistant
+// @match        *://www.zhipin.com/web/geek/*
+// @match        *://www.zhipin.com/web/chat/*
+// @match        *://www.zhipin.com/web/frame/recommend*
+// @connect      127.0.0.1
+// @grant        GM_xmlhttpRequest
+// @grant        GM_addStyle
+// ==/UserScript==
+
+(function() {
+    'use strict';
+
+    // --- 配置区 ---
+    const API_ENDPOINT = 'http://127.0.0.1:5000/get_candidate_info?name=';
+    const NAME_SELECTOR = 'span.name, .geek-name';
+    const CHECK_INTERVAL = 1500;
+
+    // --- 样式注入 ---
+    GM_addStyle(`
+        .ai-assistant-tag { display: inline-block; padding: 3px 8px; margin-left: 12px; border-radius: 5px; font-size: 12px; font-weight: bold; color: white !important; vertical-align: middle; cursor: help; transition: all 0.2s ease; z-index: 9999; }
+        .ai-assistant-tag:hover { transform: scale(1.05); box-shadow: 0 0 10px rgba(0,0,0,0.2); }
+        .ai-tag-high { background-color: #28a745; }
+        .ai-tag-medium { background-color: #ffc107; color: black !important; }
+        .ai-tag-low { background-color: #dc3545; }
+        .ai-tag-error { background-color: #6c757d; }
+    `);
+
+    // --- 核心逻辑 ---
+    function fetchAIData(name) {
+        return new Promise((resolve) => {
+            const requestUrl = API_ENDPOINT + encodeURIComponent(name);
+            console.log(`[AI脚本] 正在为 "${name}" 查询API...`);
+
+            GM_xmlhttpRequest({
+                method: 'GET',
+                url: requestUrl,
+                timeout: 5000,
+                onload: (response) => {
+                    if (response.status === 200) {
+                        const data = JSON.parse(response.responseText);
+                        console.log(`%c[AI脚本] 成功获取到 "${name}" 的数据:`, 'color: green;', data);
+                        resolve(data);
+                    } else {
+                        console.log(`%c[AI脚本] 未找到 "${name}" 的数据 (状态码: ${response.status})`, 'color: orange;');
+                        resolve(null);
+                    }
+                },
+                onerror: (err) => {
+                    console.error(`[AI脚本] API请求 "${name}" 发生网络错误:`, err);
+                    resolve(null);
+                },
+                ontimeout: () => {
+                    console.error(`[AI脚本] API请求 "${name}" 超时`);
+                    resolve(null);
+                }
+            });
+        });
+    }
+
+    function getTagClassByScore(score) {
+        if (score >= 8.5) return 'ai-tag-high';
+        if (score >= 6.5) return 'ai-tag-medium';
+        return 'ai-tag-low';
+    }
+
+    function injectTag(nameElement, data) {
+        if (nameElement.parentNode.querySelector('.ai-assistant-tag')) return;
+        const tag = document.createElement('span');
+        tag.className = 'ai-assistant-tag';
+        if (data) {
+            const score = data.score || 0.0;
+            const recMatch = data.recommendation.match(/【([^】]+)】/);
+            tag.classList.add(getTagClassByScore(score));
+            tag.textContent = `AI: ${score.toFixed(1)}分 | ${recMatch ? recMatch[1] : '查看'}`;
+            tag.title = `最匹配职位: ${data.best_position}\n市场竞争力: ${data.market_competitiveness}\n\n完整建议: ${data.recommendation}`;
+        } else {
+            tag.classList.add('ai-tag-error');
+            tag.textContent = 'AI: 未分析';
+            tag.title = '该候选人尚未被本地AI助理分析处理。';
+        }
+        nameElement.parentNode.insertBefore(tag, nameElement.nextSibling);
+    }
+
+    function processCandidates() {
+        document.querySelectorAll(NAME_SELECTOR + ':not([data-ai-annotated="true"])').forEach(async (el) => {
+            el.setAttribute('data-ai-annotated', 'true');
+            const name = el.textContent.trim();
+            if (name) {
+                const aiData = await fetchAIData(name);
+                injectTag(el, aiData);
+            }
+        });
+    }
+
+    console.log(`[AI助理脚本 v1.4 调试增强版] 启动成功！`);
+    setInterval(processCandidates, CHECK_INTERVAL);
+})();
+
+
+
+// ==UserScript==
+// @name         BOSS直聘-AI标注 (v1.6 - 终极调试版)
+// @namespace    http://tampermonkey.net/
+// @version      1.6
+// @description  【终极调试版】增加大量日志，用于排查动态加载不生效的根本原因。
+// @author       Your Name & AI Assistant
+// @match        *://www.zhipin.com/web/geek/*
+// @match        *://www.zhipin.com/web/chat/*
+// @match        *://www.zhipin.com/web/frame/recommend*
+// @connect      127.0.0.1
+// @grant        GM_xmlhttpRequest
+// @grant        GM_addStyle
+// ==/UserScript==
+
+(function() {
+    'use strict';
+    // --- 样式注入 (无需更改) ---
+    GM_addStyle(`
+        .ai-assistant-tag { display: inline-block; padding: 3px 8px; margin-left: 12px; border-radius: 5px; font-size: 12px; font-weight: bold; color: white !important; vertical-align: middle; cursor: help; transition: all 0.2s ease; z-index: 9999; }
+        .ai-tag-high { background-color: #28a745; } .ai-tag-medium { background-color: #ffc107; color: black !important; } .ai-tag-low { background-color: #dc3545; } .ai-tag-error { background-color: #6c757d; }
+    `);
+
+    const API_ENDPOINT = 'http://127.0.0.1:5000/get_candidate_info?name=';
+    const NAME_SELECTOR = 'span.name, .geek-name';
+
+    function fetchAIData(name) {
+        // ... (省略未变代码)
+    }
+    function injectTag(nameElement, data) {
+        // ... (省略未变代码)
+    }
+
+    async function processSingleCandidate(el) {
+        if (el.getAttribute('data-ai-annotated') === 'true') {
+            return; // 如果已经处理过，直接跳过
+        }
+        el.setAttribute('data-ai-annotated', 'true');
+        const name = el.textContent.trim();
+        if (name) {
+            console.log(`[AI脚本] 发现新候选人: "${name}"，正在查询API...`, el);
+            const aiData = await fetchAIData(name);
+            if (aiData) {
+                console.log(`%c[AI脚本] 成功获取到 "${name}" 的数据，准备注入标签。`, 'color: green;', aiData);
+            } else {
+                console.log(`%c[AI脚本] 未找到 "${name}" 的数据。`, 'color: orange;');
+            }
+            injectTag(el, aiData);
+        }
+    }
+
+    // --- 【【【 全新升级部分：实时监控 】】】 ---
+    console.log(`[AI助理脚本 v1.6 - 终极调试版] 启动成功！开始监控页面...`);
+
+    // 1. 创建一个观察器实例
+    const observer = new MutationObserver((mutationsList, observer) => {
+        // 【调试日志】打印出每次页面发生的变化
+        console.log('[AI脚本] MutationObserver 检测到页面变化!', mutationsList);
+
+        // 检查新添加的节点中是否有我们需要处理的候选人
+        for (const mutation of mutationsList) {
+            if (mutation.type === 'childList' && mutation.addedNodes.length > 0) {
+                mutation.addedNodes.forEach(node => {
+                    // 确保是元素节点
+                    if (node.nodeType === 1) {
+                        // 检查节点本身是否是目标
+                        if (node.matches(NAME_SELECTOR)) {
+                            processSingleCandidate(node);
+                        }
+                        // 检查节点的子孙中是否包含目标
+                        node.querySelectorAll(NAME_SELECTOR).forEach(processSingleCandidate);
+                    }
+                });
+            }
+        }
+    });
+
+    // 2. 配置观察器
+    const config = { childList: true, subtree: true };
+
+    // 3. 启动观察
+    observer.observe(document.body, config);
+
+    // 4. 立即执行一次，处理初始加载的候选人
+    console.log('[AI脚本] 正在处理页面初次加载的候选人...');
+    document.querySelectorAll(NAME_SELECTOR).forEach(processSingleCandidate);
+})();
+// ==UserScript==
+// @name         BOSS直聘-AI标注 (v1.5 - 实时监控版)
+// @namespace    http://tampermonkey.net/
+// @version      1.5
+// @description  【终极版】使用 MutationObserver 实时监控页面变化，无需F5刷新即可为动态加载的候选人添加AI标签。
+// @author       Your Name & AI Assistant
+// @match        *://www.zhipin.com/web/geek/*
+// @match        *://www.zhipin.com/web/chat/*
+// @match        *://www.zhipin.com/web/frame/recommend*
+// @connect      127.0.0.1
+// @grant        GM_xmlhttpRequest
+// @grant        GM_addStyle
+// ==/UserScript==
+
+(function() {
+    'use strict';
+
+    // --- 配置区 (无需更改) ---
+    const API_ENDPOINT = 'http://127.0.0.1:5000/get_candidate_info?name=';
+    const NAME_SELECTOR = 'span.name, .geek-name';
+
+    // --- 样式注入 (无需更改) ---
+    GM_addStyle(`
+        .ai-assistant-tag { display: inline-block; padding: 3px 8px; margin-left: 12px; border-radius: 5px; font-size: 12px; font-weight: bold; color: white !important; vertical-align: middle; cursor: help; transition: all 0.2s ease; z-index: 9999; }
+        .ai-assistant-tag:hover { transform: scale(1.05); box-shadow: 0 0 10px rgba(0,0,0,0.2); }
+        .ai-tag-high { background-color: #28a745; }
+        .ai-tag-medium { background-color: #ffc107; color: black !important; }
+        .ai-tag-low { background-color: #dc3545; }
+        .ai-tag-error { background-color: #6c757d; }
+    `);
+
+    // --- 核心逻辑 (无需更改) ---
+    function fetchAIData(name) {
+        return new Promise((resolve) => {
+            GM_xmlhttpRequest({
+                method: 'GET',
+                url: API_ENDPOINT + encodeURIComponent(name),
+                onload: (response) => {
+                    if (response.status === 200) {
+                        resolve(JSON.parse(response.responseText));
+                    } else {
+                        resolve(null);
+                    }
+                },
+                onerror: () => resolve(null)
+            });
+        });
+    }
+
+    function getTagClassByScore(score) {
+        if (score >= 8.5) return 'ai-tag-high';
+        if (score >= 6.5) return 'ai-tag-medium';
+        return 'ai-tag-low';
+    }
+
+    function injectTag(nameElement, data) {
+        if (!nameElement || nameElement.parentNode.querySelector('.ai-assistant-tag')) return;
+        const tag = document.createElement('span');
+        tag.className = 'ai-assistant-tag';
+        if (data) {
+            const score = data.score || 0.0;
+            const recMatch = data.recommendation.match(/【([^】]+)】/);
+            tag.classList.add(getTagClassByScore(score));
+            tag.textContent = `AI: ${score.toFixed(1)}分 | ${recMatch ? recMatch[1] : '查看'}`;
+            tag.title = `最匹配职位: ${data.best_position}\n市场竞争力: ${data.market_competitiveness}\n\n完整建议: ${data.recommendation}`;
+        } else {
+            tag.classList.add('ai-tag-error');
+            tag.textContent = 'AI: 未分析';
+            tag.title = '该候选人尚未被本地AI助理分析处理。';
+        }
+        nameElement.parentNode.insertBefore(tag, nameElement.nextSibling);
+    }
+
+    function processCandidates() {
+        document.querySelectorAll(NAME_SELECTOR + ':not([data-ai-annotated="true"])').forEach(async (el) => {
+            el.setAttribute('data-ai-annotated', 'true');
+            const name = el.textContent.trim();
+            if (name) {
+                const aiData = await fetchAIData(name);
+                injectTag(el, aiData);
+            }
+        });
+    }
+
+    // --- 【【【 全新升级部分：实时监控 】】】 ---
+    console.log(`[AI助理脚本 v1.5 - 实时监控版] 启动成功！`);
+
+    // 1. 创建一个观察器实例，并指定当DOM变化时要执行的回调函数
+    const observer = new MutationObserver((mutationsList, observer) => {
+        // 对于每一次DOM变化，我们都重新运行一次候选人处理函数
+        // 函数内部有 'data-ai-annotated' 标记，所以不会重复处理
+        processCandidates();
+    });
+
+    // 2. 配置观察器：我们关心子元素的添加或删除，并且需要观察整个页面的子孙节点
+    const config = { childList: true, subtree: true };
+
+    // 3. 告诉观察器去监控整个页面的 body 元素及其后代的变化
+    observer.observe(document.body, config);
+
+    // 4. 在脚本启动时，立即执行一次，以处理页面初次加载时就存在的候选人
+    processCandidates();
+
+})();
+
+
+// ==UserScript==
+// @name         BOSS直聘-AI标注 (v1.9 - 性能优化版)
+// @namespace    http://tampermonkey.net/
+// @version      1.9
+// @description  【性能优化】引入Debounce(防抖)机制，大幅降低CPU占用，彻底解决页面卡顿问题，提升流畅度。
+// @author       Your Name & AI Assistant
+// @match        *://www.zhipin.com/web/geek/*
+// @match        *://www.zhipin.com/web/chat/*
+// @match        *://www.zhipin.com/web/frame/recommend*
+// @connect      127.0.0.1
+// @grant        GM_xmlhttpRequest
+// @grant        GM_addStyle
+// ==/UserScript==
+
+(function() {
+    'use strict';
+
+    // --- 配置区 ---
+    const API_ENDPOINT = 'http://127.0.0.1:5000/get_candidate_info?name=';
+    const NAME_SELECTOR = 'span.name, .geek-name';
+    const POLLING_INTERVAL = 3000; // 轮询间隔 (毫秒)
+    const DEBOUNCE_DELAY = 300;   // 防抖延迟 (毫秒)
+
+    // --- 【【【 新增的性能优化核心：防抖函数 】】】 ---
+    function debounce(func, wait) {
+        let timeout;
+        return function(...args) {
+            const context = this;
+            clearTimeout(timeout);
+            timeout = setTimeout(() => func.apply(context, args), wait);
+        };
+    }
+
+    // --- 样式注入 ---
+    GM_addStyle(`
+        .ai-assistant-tag { display: inline-block; padding: 3px 8px; margin-left: 12px; border-radius: 5px; font-size: 12px; font-weight: bold; color: white !important; vertical-align: middle; cursor: help; transition: all 0.2s ease; z-index: 9999; }
+        .ai-assistant-tag:hover { transform: scale(1.05); box-shadow: 0 0 10px rgba(0,0,0,0.2); }
+        .ai-tag-high { background-color: #28a745; }
+        .ai-tag-medium { background-color: #ffc107; color: black !important; }
+        .ai-tag-low { background-color: #dc3545; }
+        .ai-tag-error { background-color: #6c757d; }
+    `);
+
+    // --- 核心逻辑 (保持不变) ---
+    function fetchAIData(name) {
+        return new Promise((resolve) => {
+            GM_xmlhttpRequest({
+                method: 'GET',
+                url: API_ENDPOINT + encodeURIComponent(name),
+                onload: (response) => {
+                    if (response.status === 200) { try { resolve(JSON.parse(response.responseText)); } catch (e) { resolve(null); } }
+                    else { resolve(null); }
+                },
+                onerror: () => resolve(null)
+            });
+        });
+    }
+
+    function getTagClassByScore(score) {
+        if (score >= 8.5) return 'ai-tag-high';
+        if (score >= 6.5) return 'ai-tag-medium';
+        return 'ai-tag-low';
+    }
+
+    function createOrUpdateTag(nameElement, data) {
+        if (!nameElement || !nameElement.parentNode) return;
+        let tag = nameElement.parentNode.querySelector('.ai-assistant-tag');
+        if (!tag) {
+            tag = document.createElement('span');
+            tag.className = 'ai-assistant-tag';
+            nameElement.insertAdjacentElement('afterend', tag);
+        }
+        if (data && data.name) {
+            const score = data.score || 0.0;
+            const recommendation = data.recommendation || '';
+            const recMatch = recommendation.match(/【([^】]+)】/);
+            tag.className = 'ai-assistant-tag ' + getTagClassByScore(score);
+            tag.textContent = `AI: ${score.toFixed(1)}分 | ${recMatch ? recMatch[1] : '查看'}`;
+            tag.title = `最匹配职位: ${data.best_position || 'N/A'}\n市场竞争力: ${data.market_competitiveness || 'N/A'}\n\n完整建议: ${recommendation}`;
+        } else {
+            tag.className = 'ai-assistant-tag ai-tag-error';
+            tag.textContent = 'AI: 未分析';
+            tag.title = '该候选人尚未被本地AI助理分析处理。';
+        }
+    }
+
+    function processInitialCandidates() {
+        document.querySelectorAll(NAME_SELECTOR + ':not([data-ai-processed="true"])').forEach(async (el) => {
+            el.setAttribute('data-ai-processed', 'true');
+            const name = el.textContent.trim();
+            if (name) {
+                const aiData = await fetchAIData(name);
+                createOrUpdateTag(el, aiData);
+            }
+        });
+    }
+
+    async function updatePendingTags() {
+        const pendingTags = document.querySelectorAll('.ai-tag-error');
+        if (pendingTags.length === 0) return;
+        for (const tag of pendingTags) {
+            const nameElement = tag.previousElementSibling;
+            if (nameElement && nameElement.matches(NAME_SELECTOR)) {
+                const name = nameElement.textContent.trim();
+                if (name) {
+                    const aiData = await fetchAIData(name);
+                    if (aiData && aiData.name) {
+                        createOrUpdateTag(nameElement, aiData);
+                    }
+                }
+            }
+        }
+    }
+
+    // --- 启动逻辑 ---
+    console.log(`[AI助理脚本 v1.9 - 性能优化版] 启动成功！`);
+
+    // 1. 创建一个经过“防抖”处理的函数
+    const debouncedProcess = debounce(processInitialCandidates, DEBOUNCE_DELAY);
+
+    // 2. 让 MutationObserver 调用这个“防抖”后的函数
+    const observer = new MutationObserver(() => {
+        debouncedProcess();
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+
+    // 3. 页面初次加载时，处理已存在的候选人
+    processInitialCandidates();
+
+    // 4. 启动轮询巡查员 (保持不变)
+    setInterval(updatePendingTags, POLLING_INTERVAL);
+
+})();

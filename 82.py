@@ -1,0 +1,758 @@
+print("DEBUG: Python interpreter has started reading 82.py...") # <--- 添加这一行
+#  ===================================================================================
+# AI 招聘助理 v20.0 - 高通量并发版
+# ===================================================================================
+# 版本说明:
+# - 【【【 高通量并发核心 】】】:
+#   1. 重构文件监听与任务分发机制。不再依赖剪贴板，而是直接处理传入的文件内容。
+#   2. 从根本上解决了快速复制时因剪贴板被覆盖而导致的简历遗漏问题，实现100%任务接收。
+#   3. 新的工作流对高并发场景极其友好，处理速度和稳定性大幅提升。
+# - 【【【 精简决策输出 】】】:
+#   1. 优化AI Prompt，要求“简历真实性”评估的理由部分极度精简。
+#   2. 修改终端打印逻辑，将真实性评估的核心分数浓缩在一行展示，去除理由干扰，聚焦核心数据。
+# - v19.1 版本的所有健壮性特性（如智能处理 evaluation 字段）被完整保留。
+# ===================================================================================
+import os
+if 'all_proxy' in os.environ: del os.environ['all_proxy']
+if 'ALL_PROXY' in os.environ: del os.environ['ALL_PROXY']
+import asyncio
+import hashlib
+import json
+import logging
+import re
+import sys
+import tempfile
+import time
+import traceback
+import unicodedata
+import uuid
+import shutil  # <--- 添加这一行
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+
+import google.generativeai as genai
+import notion_client
+# === v20.0 升级点 ===: pyperclip 不再是核心流程的依赖，可以移除，但为了方便未来扩展或调试，暂时保留
+# import pyperclip 
+from notion_client.errors import APIResponseError
+
+try:
+    from watchdog.observers import Observer
+    from watchdog.events import FileSystemEventHandler
+    WATCHDOG_AVAILABLE = True
+except ImportError:
+    WATCHDOG_AVAILABLE = False
+
+try:
+    from qdrant_client import AsyncQdrantClient, models
+    from sentence_transformers import SentenceTransformer
+    QDRANT_AVAILABLE = True
+except ImportError:
+    QDRANT_AVAILABLE = False
+
+try:
+    from PIL import Image, ImageGrab
+    import pytesseract
+    PIL_AVAILABLE = True
+except ImportError:
+    PIL_AVAILABLE = False
+
+# === v20.0 升级点 ===: 监听一个更通用的 "inbox" 目录
+IPC_DIR = Path.home() / ".ai_assistant_ipc"
+INBOX_DIR = IPC_DIR / "inbox" # 所有待处理简历都将作为文件出现在这里
+ARCHIVE_DIR = IPC_DIR / "archive" # <--- 添加这一行，定义存档目录
+# === v20.0 升级点 ===: 不再需要独立的信号文件
+# TRIGGER_TEXT_FILE = IPC_DIR / "trigger_text"
+# TRIGGER_IMAGE_FILE = IPC_DIR / "trigger_image"
+
+API_KEY = "AIzaSyCfOhsqjWI2bUU1QCFBmZf5lpOq3RDGwJk"
+NOTION_TOKEN = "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"
+JD_HUB_DATABASE_ID = "23a584b1cda380ed8d7bceb856c6dc0c"
+CANDIDATE_DB_ID = "22a584b1cda3802dbb5dd8e1aba9a967"
+CANDIDATE_PROFILE_HUB_DB_ID = "238584b1cda380888c78ee2ca403cd72"
+TRAINING_HUB_DATABASE_ID = "231584b1cda380a1927be2ab6f22cf33"
+COMPANY_DB_ID = "249584b1cda3808880bdde866f939f60"
+
+NOTION_PROPS = {
+    "analysis_total_id": "TotalID", "analysis_name": "候选人姓名", "analysis_score": "最高匹配分",
+    "analysis_best_position": "最匹配职位", "analysis_reason": "评分理由",
+    "analysis_date": "创建时间", "analysis_phone": "联系电话", "analysis_email": "候选人邮箱",
+    "analysis_relation_to_company": "关联公司情报", "jd_hard_requirements": "硬性门槛", "jd_status": "状态",
+    "jd_title": "职位名称", "profile_name": "姓名", "profile_age": "年龄", "profile_gender": "性别",
+    "profile_education": "学历", "profile_experience": "岗位经验", "profile_core_skills": "核心能力或技能",
+    "profile_current_location": "目前所在地", "profile_desired_city": "期望城市", "profile_current_salary": "目前薪资",
+    "profile_expected_salary": "期望薪资", "profile_availability": "到岗时间", "profile_resume_hash": "简历内容哈希",
+    "profile_relation_to_analysis": "关联分析报告", "training_task_title": "训练任务", "training_task_type": "任务类型",
+    "training_input": "源数据 (Input)", "training_output": "理想输出 (Output)", "training_status": "标注状态",
+    "training_relation_to_candidate": "源链接-候选人中心", "comp_name": "公司名称",
+    "comp_relation_to_analysis": "候选人档案", "comp_relation_to_profile": "候选人信息库"
+}
+
+# === v20.0 升级点 ===: 修改AI Prompt，要求精简真实性评估的理由
+AI_PROMPT_TEMPLATE = """
+角色
+你是一位顶级的AI技术猎头和人才战略顾问。你的任务是快速、精准地评估候选人，并为招聘决策者提供直接、有价值的商业洞察。
+
+核心规则
+强制逐项检查: 对于【硬性门槛】，必须在hard_req_breakdown中对每一项进行独立的“是/否/不明确”评估。
+评分与门槛强绑定: hard_req_breakdown 中只要有任何一项的 "met" 为 "否"，最终的 "score" 就【必须】在 0.0 到 2.0 之间。
+档案提取: 必须尽可能完整地提取 profile_data 中的所有字段。
+真实性评估: 必须在 authenticity_assessment 中对简历的“AI代写可能性”和“经历虚构风险”进行 0-10 分的评估。理由(reason)部分【必须保持一句话以内的极度精简】，例如：“标准简历语言”或“项目细节不足”。
+人才价值评估 (Talent Assessment): 必须在 talent_assessment 部分，用简洁、精炼的语言（每点一两句话）完成以下三个维度的分析：
+market_competitiveness: 综合候选人的年龄、经验、技能栈和稳定性，判断其在当前市场上的稀缺度和价值。分类为：【普通人才】、【优质人才】、【稀缺人才】、【顶尖人才】之一，并给出核心理由。
+recommendation: 根据前面的评估结果，给出明确的推进建议。例如：【建议立即推进】、【建议作为人才储备】、【建议关注，待经验更丰富】、【不建议推进】等，并说明关键决策依据。
+learnable_insights: 从候选人的职业发展路径、技能组合或项目经验中，提炼出1-2个最值得招聘团队学习的、具有启发性的点。如果没有，则明确指出“无特别之处”。
+
+补充上下文 (来自内部人才库)
+{retrieved_context}
+
+输入
+职位要求清单 (JDs): 
+{jd_input}
+
+输入文本 (候选人简历): 
+{resume_text}
+
+输出格式 (严格遵循此JSON结构)
+{{
+    "is_resume": true,
+    "profile_data": {{
+        "name":"...", "email":"...", "phone":"...", "age":null, "gender":"...", "education":"...", "work_experience_summary":"...", "core_competencies":"...", "current_location":"...", "desired_city":"...", "current_salary":"...", "expected_salary":"...", "availability":"..."
+    }},
+    "evaluation": {{
+        "position_analysis": [
+            {{
+                "position_title":"...",
+                "score":0.0,
+                "hard_req_breakdown":[],
+                "reasoning":"..."
+            }}
+        ]
+    }},
+    "authenticity_assessment": {{
+        "aigc_probability_score":0.0,
+        "aigc_probability_reason":"...",
+        "fabrication_risk_score":0.0,
+        "fabrication_risk_reason":"..."
+    }},
+    "talent_assessment": {{
+        "market_competitiveness": "【稀缺人才】 - 理由...",
+        "recommendation": "【建议立即推进】 - 依据...",
+        "learnable_insights": "..."
+    }}
+}}
+"""
+
+SAFETY_SETTINGS = [
+    {"category": c, "threshold": "BLOCK_NONE"} for c in [
+        "HARM_CATEGORY_HARASSMENT", "HARM_CATEGORY_HATE_SPEECH", 
+        "HARM_CATEGORY_SEXUALLY_EXPLICIT", "HARM_CATEGORY_DANGEROUS_CONTENT"
+    ]
+]
+
+flash_model, ACTIVE_JD_DATA, app_controller, IS_RAG_ENABLED = None, {}, None, False
+QDRANT_CLIENT: AsyncQdrantClient = None
+EMBEDDING_MODEL: SentenceTransformer = None
+QDRANT_COLLECTION_NAME = "ai_recruitment_hub_v2"
+
+task_queue = asyncio.Queue()
+candidate_id_counter = None
+summary_list = []
+summary_list_lock = asyncio.Lock()
+
+class AppController:
+    def __init__(self): self.should_exit = False
+    def trigger_exit(self):
+        print("\n>> 收到退出指令，正在准备安全关闭...")
+        self.should_exit = True
+
+class AsyncSafeCounter:
+    def __init__(self, start_id=0): self.value = start_id; self.lock = asyncio.Lock()
+    async def get_next(self):
+        async with self.lock: self.value += 1; return self.value
+
+def setup_api():
+    global flash_model
+    try:
+        genai.configure(api_key=API_KEY)
+        flash_model = genai.GenerativeModel('models/gemini-2.5-flash', generation_config={"response_mime_type": "application/json"})
+        print(">> [AI引擎] Gemini 1.5 Flash 模型初始化成功。")
+        return True
+    except Exception as e: print(f"!! [AI引擎] 初始化失败: {e}"); return False
+
+async def setup_qdrant_async():
+    global QDRANT_CLIENT, EMBEDDING_MODEL, IS_RAG_ENABLED
+    if not QDRANT_AVAILABLE:
+        print("❌ [知识库] 严重错误: qdrant-client 或 sentence-transformers 未安装。")
+        IS_RAG_ENABLED = False; return
+    try:
+        print(">> [知识库] 正在加载本地 embedding 模型...")
+        EMBEDDING_MODEL = SentenceTransformer('paraphrase-multilingual-MiniLM-L12-v2')
+        vector_size = EMBEDDING_MODEL.get_sentence_embedding_dimension()
+        print(f"✅ [知识库] Embedding 模型加载成功，向量维度: {vector_size}。")
+        print(">> [知识库] 正在连接到 Qdrant 服务 (localhost:6333)...")
+        QDRANT_CLIENT = AsyncQdrantClient(host="localhost", port=6333)
+        collection_exists = await QDRANT_CLIENT.collection_exists(collection_name=QDRANT_COLLECTION_NAME)
+        if not collection_exists:
+            print(f">> [知识库] 集合 '{QDRANT_COLLECTION_NAME}' 不存在，正在创建...")
+            await QDRANT_CLIENT.create_collection(
+                collection_name=QDRANT_COLLECTION_NAME,
+                vectors_config=models.VectorParams(size=vector_size, distance=models.Distance.COSINE)
+            )
+        count = await QDRANT_CLIENT.count(collection_name=QDRANT_COLLECTION_NAME, exact=True)
+        print(f"✅ [知识库] 成功连接到 Qdrant！当前库中有 {count.count} 条记录。")
+        IS_RAG_ENABLED = True
+    except Exception as e:
+        print(f"❌ [知识库] 严重错误: 无法连接到 Qdrant: {e}")
+        IS_RAG_ENABLED = False
+
+def get_text_embedding(text: str):
+    if not EMBEDDING_MODEL: return None
+    return EMBEDDING_MODEL.encode(text, convert_to_tensor=False).tolist()
+
+async def get_page_content_async(notion, page_id):
+    content, has_more, start_cursor = [], True, None
+    try:
+        while has_more:
+            response = await notion.blocks.children.list(block_id=page_id, start_cursor=start_cursor)
+            for block in response.get("results", []):
+                if 'type' in block and block.get(block['type'], {}).get('rich_text'):
+                    for text_part in block[block['type']]['rich_text']:
+                        content.append(text_part.get('plain_text', ''))
+            has_more, start_cursor = response.get("has_more"), response.get("next_cursor")
+        return "\n".join(content)
+    except Exception as e: print(f"!! [深度抓取] 读取页面 {page_id} 内容失败: {e}"); return ""
+
+async def load_active_jd_from_notion_async():
+    global ACTIVE_JD_DATA
+    try:
+        print(">> [JD加载器] 正在从Notion同步“有效”JD...")
+        async with notion_client.AsyncClient(auth=NOTION_TOKEN, timeout_ms=30000) as notion:
+            has_more, start_cursor, active_pages = True, None, []
+            while has_more:
+                response = await notion.databases.query(
+                    database_id=JD_HUB_DATABASE_ID,
+                    filter={"property": NOTION_PROPS["jd_status"], "select": {"equals": "Active"}},
+                    start_cursor=start_cursor
+                )
+                active_pages.extend(response.get("results", []))
+                has_more, start_cursor = response.get("has_more"), response.get("next_cursor")
+            
+            print(f">> [深度抓取] 发现 {len(active_pages)} 个有效职位，开始逐一抓取正文内容...")
+            tasks = [get_page_content_async(notion, page['id']) for page in active_pages]
+            all_contents = await asyncio.gather(*tasks)
+
+            jds = {}
+            for page, page_body_text in zip(active_pages, all_contents):
+                props = page.get('properties', {})
+                title = props.get(NOTION_PROPS["jd_title"], {}).get('title', [{}])[0].get('plain_text', f"未知_{page['id']}")
+                hard_reqs = "".join(t.get('plain_text', '') for t in props.get(NOTION_PROPS["jd_hard_requirements"], {}).get('rich_text', [])).strip()
+                if hard_reqs or page_body_text:
+                    jds[title] = {"hard_requirements": hard_reqs, "main_content": page_body_text.strip()}
+                    print(f"  ✅ 成功抓取: {title}")
+            
+            ACTIVE_JD_DATA = jds
+            print(f"✅ [JD加载器] 成功加载 {len(jds)} 个有效职位的完整JD。"); return True
+    except Exception as e: print(f"!! [JD加载器] 同步JD时出错: {e}"); return False
+
+async def get_current_max_total_id_async():
+    total_id_prop = NOTION_PROPS.get("analysis_total_id")
+    if not CANDIDATE_DB_ID or not total_id_prop: return 0
+    try:
+        async with notion_client.AsyncClient(auth=NOTION_TOKEN, timeout_ms=30000) as notion:
+            response = await notion.databases.query(
+                database_id=CANDIDATE_DB_ID,
+                sorts=[{"property": total_id_prop, "direction": "descending"}],
+                page_size=1
+            )
+            results = response.get("results")
+            if not results: return 0
+            last_id = results[0].get("properties", {}).get(total_id_prop, {}).get("number", 0)
+            return last_id if last_id is not None else 0
+    except Exception: return 0
+
+def clean_json_response(text: str) -> str:
+    match = re.search(r"```json\s*(\{.*\})\s*```", text, re.DOTALL)
+    if match: return match.group(1)
+    text = text.strip()
+    start, end = text.find('{'), text.rfind('}')
+    return text[start:end+1] if start != -1 and end != -1 else "{}"
+
+def clean_text(input_text: str) -> str:
+    if not isinstance(input_text, str): return ""
+    text = unicodedata.normalize('NFKC', input_text)
+    text = ''.join(ch for ch in text if unicodedata.category(ch)[0] != 'C' or ch in '\n\r\t')
+    text = re.sub(r'[ \t]+', ' ', text)
+    text = re.sub(r'\n\s*\n', '\n\n', text)
+    return text.strip()
+
+async def calculate_and_print_scores(parsed_data, candidate_id):
+    if not isinstance(parsed_data, dict):
+        print(f"!! [评分错误] ID {candidate_id}: AI返回的数据不是有效的字典格式，无法评分。")
+        return None
+
+    candidate_name = parsed_data.get("profile_data", {}).get("name", "未知候选人")
+    evaluation_dict = parsed_data.get("evaluation")
+    
+    if not isinstance(evaluation_dict, dict):
+        print(f"!! [评分警告] ID {candidate_id}: 'evaluation' 字段不是字典，而是 {type(evaluation_dict).__name__}。")
+        if isinstance(evaluation_dict, list) and evaluation_dict and isinstance(evaluation_dict[0], dict):
+            parsed_data["evaluation"] = evaluation_dict[0]
+            evaluation_dict = parsed_data["evaluation"]
+            print(f"   -> [自动修正] 已将 'evaluation' 从列表修正为字典。")
+        else:
+            print(f"!! [评分错误] ID {candidate_id}: 无法从非标准格式中恢复 'evaluation' 数据。将使用空评估。")
+            parsed_data["evaluation"] = {}
+            evaluation_dict = parsed_data["evaluation"]
+
+    analysis_list = evaluation_dict.get("position_analysis", [])
+    
+    if not isinstance(analysis_list, list):
+        print(f"!! [评分错误] ID {candidate_id}: 'position_analysis' 字段不是列表格式。")
+        analysis_list = []
+
+    for analysis in analysis_list:
+        if not isinstance(analysis, dict): continue
+        breakdown = analysis.get("hard_req_breakdown", [])
+        analysis['hard_req_passed'] = not any(item.get("met") == "否" for item in breakdown)
+
+    print("\n" + "="*70)
+    print(f"--- 候选人 [{candidate_id}] “{candidate_name}” 综合筛选结果 ---")
+    print(f"| {'职位名称'.ljust(34)} | {'硬性门槛是否通过'.ljust(12)} | {'综合评分'.ljust(10)} |")
+    print(f"|{'-'*36}|{'-'*18}|{'-'*15}|")
+
+    sorted_list = sorted(
+        [a for a in analysis_list if isinstance(a, dict)], 
+        key=lambda x: (x.get('hard_req_passed', False), x.get('score', 0.0)), 
+        reverse=True
+    )
+    
+    best_position = "无匹配职位"
+    if not sorted_list:
+        print("| 未找到任何匹配分析。".ljust(72) + "|")
+    else:
+        best_position = sorted_list[0].get('position_title', '未知职位')
+        for item in sorted_list:
+            title = item.get('position_title', '未知职位')
+            score_str = f"{item.get('score', 0.0):.1f} / 10"
+            passed_str = "✅ 通过" if item.get('hard_req_passed', False) else "❌ 不通过"
+            print(f"| {title[:34].ljust(34)} | {passed_str.ljust(16)} | {score_str.ljust(10)} |")
+
+    print("="*70)
+    
+    parsed_data["evaluation"]["position_analysis"] = sorted_list
+    
+    async with summary_list_lock:
+        summary_list.append({"name": candidate_name, "position": best_position})
+        
+    return parsed_data
+
+def stream_print(text, speed=0.005): # 加快打印速度
+    for char in text:
+        print(char, end='', flush=True)
+        time.sleep(speed)
+    print()
+
+async def write_to_training_hub_async(resume_text, parsed_data, analysis_page_id, profile_page_id):
+    if not TRAINING_HUB_DATABASE_ID or not isinstance(parsed_data, dict): return
+    try:
+        async with notion_client.AsyncClient(auth=NOTION_TOKEN, timeout_ms=30000) as notion:
+            title = f"【实时分析】{parsed_data.get('profile_data', {}).get('name', '未知')}"
+            output_str = json.dumps(parsed_data, ensure_ascii=False, indent=2)
+            props = {
+                NOTION_PROPS["training_task_title"]: {"title": [{"text": {"content": title}}]},
+                NOTION_PROPS["training_input"]: {"rich_text": [{"type": "text", "text": {"content": resume_text[:1999]}}]},
+                NOTION_PROPS["training_output"]: {"rich_text": [{"type": "text", "text": {"content": output_str[:1999]}}]},
+                NOTION_PROPS["training_status"]: {"select": {"name": "待审核"}},
+            }
+            if "training_task_type" in NOTION_PROPS: 
+                props[NOTION_PROPS["training_task_type"]] = {"select": {"name": "简历分析-RAG版"}}
+            
+            relation_id = analysis_page_id or profile_page_id
+            if relation_id and "training_relation_to_candidate" in NOTION_PROPS:
+                props[NOTION_PROPS["training_relation_to_candidate"]] = {"relation": [{"id": relation_id}]}
+
+            await notion.pages.create(
+                parent={"database_id": TRAINING_HUB_DATABASE_ID},
+                properties={k:v for k,v in props.items() if v}
+            )
+            print(f"  > [后台任务] 已写入训练中心。")
+    except Exception as e: print(f"  !! [后台任务] 写入训练中心失败: {e}")
+
+async def vectorize_profile_async(profile_page_id, parsed_data):
+    if not IS_RAG_ENABLED or not profile_page_id or not isinstance(parsed_data, dict): return
+    
+    profile = parsed_data.get('profile_data', {})
+    name = profile.get('name', '未知')
+    try:
+        loop = asyncio.get_running_loop()
+        text_to_embed = f"候选人姓名: {name}, 学历: {profile.get('education', 'N/A')}, 经验: {profile.get('work_experience_summary', 'N/A')}, 技能: {profile.get('core_competencies', 'N/A')}"
+        vector = await loop.run_in_executor(None, get_text_embedding, text_to_embed)
+        if vector is None: return
+        
+        point_id = str(uuid.uuid4())
+        await QDRANT_CLIENT.upsert(
+            collection_name=QDRANT_COLLECTION_NAME,
+            points=[models.PointStruct(
+                id=point_id, 
+                vector=vector, 
+                payload={
+                    "source_db": "candidate_profile", 
+                    "source_title": f"候选人档案: {name}", 
+                    "profile_id": str(profile_page_id), 
+                    "text": text_to_embed
+                }
+            )],
+            wait=True
+        )
+        print(f"  > [后台任务] 已将 '{name}' 的档案向量化并存入 Qdrant。")
+    except Exception as e: print(f"  !! [后台任务] 向量化档案失败: {e}")
+
+async def comprehensive_sync_in_background_async(parsed_data, resume_text, new_id):
+    if not isinstance(parsed_data, dict): return
+    
+    profile_data = parsed_data.get("profile_data", {})
+    analysis_page_id, profile_page_id = None, None
+
+    async with notion_client.AsyncClient(auth=NOTION_TOKEN, timeout_ms=60000) as notion:
+        try:
+            name = profile_data.get("name") or "未知候选人"
+            phone, email = profile_data.get("phone"), profile_data.get("email")
+            
+            sorted_analysis = parsed_data.get("evaluation", {}).get("position_analysis", [])
+            highest_item = sorted_analysis[0] if isinstance(sorted_analysis, list) and sorted_analysis else {}
+            reason_summary = [f"- {item.get('position_title', '未知')} ({item.get('score', 0.0):.1f}分): {item.get('reasoning', '无')}" for item in sorted_analysis if isinstance(item, dict)]
+
+            props = {
+                NOTION_PROPS["analysis_total_id"]: {"number": new_id},
+                NOTION_PROPS["analysis_name"]: {"title": [{"text": {"content": name}}]},
+                NOTION_PROPS["analysis_phone"]: {"phone_number": phone},
+                NOTION_PROPS["analysis_email"]: {"email": email},
+                NOTION_PROPS["analysis_date"]: {"date": {"start": datetime.now(timezone(timedelta(hours=8))).isoformat()}},
+                NOTION_PROPS["analysis_score"]: {"number": highest_item.get('score', 0.0)},
+                NOTION_PROPS["analysis_best_position"]: {"rich_text": [{"text": {"content": highest_item.get('position_title', "无")}}]},
+                NOTION_PROPS["analysis_reason"]: {"rich_text": [{"text": {"content": "\n".join(reason_summary)[:1999]}}]},
+            }
+            new_analysis_page = await notion.pages.create(
+                parent={"database_id": CANDIDATE_DB_ID},
+                properties={k:v for k,v in props.items() if v}
+            )
+            analysis_page_id = new_analysis_page['id']
+            print(f"  > [后台同步] 已为【第 {new_id} 号】创建分析报告。")
+        except Exception as e: print(f"!! [后台同步] ID {new_id} 同步分析报告失败: {e}")
+
+        try:
+            def create_rich_text(v): return {"rich_text": [{"text": {"content": str(v)}}]} if v else None
+            props = {
+                NOTION_PROPS["profile_name"]: {"title": [{"text": {"content": profile_data.get("name") or "未知"}}]},
+                NOTION_PROPS["profile_education"]: create_rich_text(profile_data.get("education")),
+                NOTION_PROPS["profile_experience"]: create_rich_text(profile_data.get("work_experience_summary")),
+                NOTION_PROPS["profile_core_skills"]: create_rich_text(profile_data.get("core_competencies")),
+                NOTION_PROPS["profile_current_location"]: create_rich_text(profile_data.get("current_location")),
+                NOTION_PROPS["profile_desired_city"]: create_rich_text(profile_data.get("desired_city")),
+                NOTION_PROPS["profile_current_salary"]: create_rich_text(profile_data.get("current_salary")),
+                NOTION_PROPS["profile_expected_salary"]: create_rich_text(profile_data.get("expected_salary")),
+                NOTION_PROPS["profile_availability"]: create_rich_text(profile_data.get("availability")),
+                NOTION_PROPS["profile_resume_hash"]: create_rich_text(hashlib.sha256(resume_text.encode('utf-8')).hexdigest()),
+            }
+            age_val = profile_data.get("age")
+            if age_val: props[NOTION_PROPS["profile_age"]] = {"number": int(age_val)}
+            gender_val = profile_data.get("gender")
+            if gender_val in ["男", "女"]: props[NOTION_PROPS["profile_gender"]] = {"select": {"name": gender_val}}
+            if analysis_page_id: props[NOTION_PROPS["profile_relation_to_analysis"]] = {"relation": [{"id": analysis_page_id}]}
+
+            new_profile_page = await notion.pages.create(
+                parent={"database_id": CANDIDATE_PROFILE_HUB_DB_ID},
+                properties={k: v for k, v in props.items() if v}
+            )
+            profile_page_id = new_profile_page['id']
+            print(f"  > [后台同步] 已为【第 {new_id} 号】创建增强版档案。")
+        except Exception as e: print(f"!! [后台同步] ID {new_id} 同步档案失败: {e}")
+
+    if profile_page_id: asyncio.create_task(vectorize_profile_async(profile_page_id, parsed_data))
+    asyncio.create_task(write_to_training_hub_async(resume_text, parsed_data, analysis_page_id, profile_page_id))
+    print(f"  > [后台同步] 【第 {new_id} 号】候选人所有同步任务已启动。")
+
+async def query_knowledge_base_async(query_text, top_n=3):
+    if not IS_RAG_ENABLED: return "内部人才库未启用。"
+    try:
+        loop = asyncio.get_running_loop()
+        query_vector = await loop.run_in_executor(None, get_text_embedding, query_text[:1024])
+        if query_vector is None: return "内部人才库 embedding 失败。"
+        
+        search_result = await QDRANT_CLIENT.search(
+            collection_name=QDRANT_COLLECTION_NAME,
+            query_vector=query_vector,
+            limit=top_n
+        )
+        if not search_result: return "在内部人才库中未找到相关记录。"
+        
+        context = "以下是内部人才库中可能相关的历史记录：\n"
+        for i, doc in enumerate(search_result):
+            context += f"\n--- 相关记录 {i+1} (相似度: {doc.score:.2%}) ---\n"
+            context += f"来源: {doc.payload.get('source_title', '未知')}\n内容摘要: {doc.payload.get('text', '')}\n"
+        return context.strip()
+    except Exception as e: print(f"!! [RAG查询错误] 查询 Qdrant 时出错: {e}"); return "查询内部人才库时发生错误。"
+
+def format_ai_quick_preview(data):
+    if not isinstance(data, dict): return "AI快速预览生成失败：数据格式错误。"
+    output = ["="*26 + " AI 快速预览报告 " + "="*26]
+    
+    profile = data.get("profile_data", {})
+    if profile:
+        output.append("\n👤 候选人档案 (Candidate Profile)")
+        output.append(f"   - 姓名 (Name): {profile.get('name', 'N/A')}")
+        output.append(f"   - 经验 (Experience): {profile.get('work_experience_summary', 'N/A')}")
+
+    auth = data.get("authenticity_assessment", {})
+    if auth:
+        aigc, fab = auth.get("aigc_probability_score", 0.0), auth.get("fabrication_risk_score", 0.0)
+        overall = max(0, 10 - (aigc * 0.4 + fab * 0.6))
+        output.append("\n🕵️ 简历真实性评估 (Authenticity Assessment)")
+        output.append(f"   - 综合真实性评分 (Overall Score): {overall:.1f} / 10.0")
+
+    output.append("\n" + "="*70)
+    return "\n".join(output)
+
+# === v20.0 升级点 ===: 函数现在接收 content_input, 它可以是文本内容也可以是图片路径
+async def trigger_smart_analysis_async(content_input, new_candidate_id):
+    loop = asyncio.get_running_loop()
+    resume_text = None
+    is_image = isinstance(content_input, Path) or (isinstance(content_input, str) and os.path.isfile(content_input))
+
+    if is_image:
+        print(f"  > [内容识别] 检测到图片路径，正在进行 OCR...")
+        try:
+            image_path = str(content_input)
+            image = await loop.run_in_executor(None, Image.open, image_path)
+            raw_ocr_text = await loop.run_in_executor(None, pytesseract.image_to_string, image, 'chi_sim+eng')
+            resume_text = clean_text(raw_ocr_text)
+            # 在任务处理完后，由 FileTriggerHandler 负责删除文件
+        except Exception as ocr_error:
+            print(f"!! [OCR错误] 处理图片失败: {ocr_error}")
+    else:
+        resume_text = clean_text(content_input)
+
+    if not resume_text or len(resume_text.strip()) < 50:
+        print(f">> [预检] ID {new_candidate_id} 内容过短或清洗后为空，已跳过。"); return
+    
+    jd_input_text = "\n\n---\n\n".join(
+        [f"## 职位: {title}\n【硬性门槛】:\n{data.get('hard_requirements', '')}\n【其他要求】:\n{data.get('main_content', '')}".strip() 
+        for title, data in ACTIVE_JD_DATA.items()]
+    )
+    
+    print(f"  > [RAG] 正在查询 Qdrant 获取【第 {new_candidate_id} 号】候选人上下文...")
+    retrieved_context = await query_knowledge_base_async(resume_text)
+    print(f"  > [RAG] 查询完成。")
+    
+    final_prompt = AI_PROMPT_TEMPLATE.format(jd_input=jd_input_text, resume_text=resume_text, retrieved_context=retrieved_context)
+    
+    parsed_data = None
+    for attempt in range(3):
+        try:
+            print(f"  > [AI分析] 正在向模型发起请求... (第 {attempt + 1} 次尝试)")
+            response = await flash_model.generate_content_async(
+                final_prompt,
+                request_options={"timeout": 180},
+                safety_settings=SAFETY_SETTINGS
+            )
+            # Gemini 1.5 with json mode should already return valid json, but clean is a good fallback
+            cleaned_json = clean_json_response(response.text) 
+            if not cleaned_json: raise ValueError("AI did not return a valid JSON structure.")
+            parsed_data = json.loads(cleaned_json)
+            if isinstance(parsed_data, dict): break
+            else: raise TypeError(f"AI返回了非预期的格式: {type(parsed_data)}")
+        except Exception as e:
+            print(f"  !! [AI分析警告] 第 {attempt + 1} 次尝试失败: {e}")
+            if attempt < 2: await asyncio.sleep(2)
+            else: print(f"!! [AI分析失败] ID {new_candidate_id}: 模型在3次尝试后仍失败。"); return
+
+    if not parsed_data or not parsed_data.get("is_resume", False):
+        print(f">> [AI哨兵] AI判断【第 {new_candidate_id} 号】输入不是有效简历或数据无效，已跳过。"); return
+
+    quick_preview = format_ai_quick_preview(parsed_data)
+    stream_print(quick_preview)
+    
+    data_with_scores = await calculate_and_print_scores(parsed_data, new_candidate_id)
+    if data_with_scores is None: return
+
+    auth_assessment = data_with_scores.get("authenticity_assessment", {})
+    talent_assessment = data_with_scores.get("talent_assessment", {})
+    if auth_assessment or talent_assessment:
+        print("\n" + "="*28 + " 决策辅助中心 " + "="*28)
+        if auth_assessment:
+            aigc_score = auth_assessment.get("aigc_probability_score", "N/A")
+            fab_score = auth_assessment.get("fabrication_risk_score", "N/A")
+            # === v20.0 升级点 ===: 精简真实性评估的输出
+            print(f"🕵️【简历真实性评估】")
+            stream_print(f"  - AI代写可能性: {aigc_score}/10 | 经历虚构风险: {fab_score}/10")
+        
+        if talent_assessment:
+            print(f"\n💡【人才价值综合评估】")
+            stream_print(f"  - 市场竞争力: {talent_assessment.get('market_competitiveness', '评估失败')}")
+            stream_print(f"  - 推进建议: {talent_assessment.get('recommendation', '评估失败')}")
+            stream_print(f"  - 可学习洞察: {talent_assessment.get('learnable_insights', '评估失败')}")
+        print("="*70)
+
+    asyncio.create_task(comprehensive_sync_in_background_async(data_with_scores, resume_text, new_candidate_id))
+    candidate_name = data_with_scores.get("profile_data", {}).get("name", "未知")
+    print(f"--- ✅【第 {new_candidate_id} 号】候选人 “{candidate_name}” 分析完毕 (后台同步中...) ---")
+
+async def consumer_worker_async(queue, counter):
+    while not app_controller.should_exit:
+        try:
+            # content_input 可以是文本字符串，也可以是图片文件的 Path 对象
+            content_input = await queue.get()
+            new_id = await counter.get_next()
+            print(f"\n--- 正在分析【第 {new_id} 号】候选人 ---")
+            await trigger_smart_analysis_async(content_input, new_id)
+            queue.task_done()
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            print(f"!! [消费者任务错误]: 捕获到未处理的异常，任务已跳过。")
+            traceback.print_exc()
+
+async def print_final_summary():
+    async with summary_list_lock:
+        if not summary_list: print("\n>> 本次运行未分析任何候选人。"); return
+        print("\n\n" + "="*25 + " 本次运行最终汇总 " + "="*25)
+        print(f"| {'候选人姓名'.ljust(20)} | {'最匹配职位'.ljust(43)} |")
+        print(f"|{'-'*22}|{'-'*45}|")
+        for item in summary_list:
+            print(f"| {item.get('name', 'N/A')[:20].ljust(20)} | {item.get('position', 'N/A')[:43].ljust(43)} |")
+        print("="*70)
+
+# === v20.0 升级点 ===: 全新的、更可靠的文件处理器
+class InboxHandler(FileSystemEventHandler):
+    def __init__(self, loop, queue):
+        self.loop = loop
+        self.queue = queue
+        self.last_processed_time = {} # 防止重复处理
+
+    def on_created(self, event):
+        if event.is_directory:
+            return
+        
+        filepath = Path(event.src_path)
+        # 简单的防抖，如果在0.5秒内重复收到同一文件的事件，则忽略
+        now = time.time()
+        if filepath in self.last_processed_time and now - self.last_processed_time[filepath] < 0.5:
+            return
+        self.last_processed_time[filepath] = now
+        
+        # 将文件处理任务安全地提交到asyncio事件循环
+        asyncio.run_coroutine_threadsafe(self.process_file(filepath), self.loop)
+
+       async def process_file(self, filepath: Path):
+        try:
+            # 等待一小段时间确保文件已写完
+            await asyncio.sleep(0.2) 
+            
+            file_extension = filepath.suffix.lower()
+            
+            # 标记文件是否需要后续移动（图片文件由主逻辑处理完再移动）
+            should_move_now = True
+
+            if file_extension in ['.txt', '.md', '.rtf']:
+                print(f"\n>> [收件箱] 收到文本简历: {filepath.name}")
+                content = filepath.read_text(encoding='utf-8')
+                await self.queue.put(content)
+                print(f"   -> ✅ 文本内容已加入队列 (当前队列数: {self.queue.qsize()})")
+
+            elif file_extension in ['.png', '.jpg', '.jpeg', '.bmp', '.gif']:
+                print(f"\n>> [收件箱] 收到图片简历: {filepath.name}")
+                # 对于图片，我们传递路径，让消费者去处理OCR
+                await self.queue.put(filepath)
+                print(f"   -> ✅ 图片路径已加入队列 (当前队列数: {self.queue.qsize()})")
+                # 暂时不移动图片，等待OCR完成后再处理
+                should_move_now = False
+
+            else:
+                print(f"   -> 🟡 文件类型 '{file_extension}' 不支持，已忽略。")
+
+            # --- V20.1 核心修改: 将文件移动到存档 ---
+            if should_move_now:
+                try:
+                    # 确保目标目录存在
+                    ARCHIVE_DIR.mkdir(exist_ok=True)
+                    # 移动文件
+                    shutil.move(str(filepath), str(ARCHIVE_DIR / filepath.name))
+                    print(f"   -> 🗄️ 文件 '{filepath.name}' 已存档。")
+                except Exception as e:
+                    # 如果移动失败（例如文件已被占用），尝试删除作为后备方案
+                    print(f"   -> !! 移动文件 {filepath.name} 到存档失败: {e}。尝试删除...")
+                    try:
+                        os.unlink(filepath)
+                    except OSError as unlink_e:
+                        print(f"   -> !! 删除文件 {filepath.name} 也失败: {unlink_e}")
+
+        except Exception as e:
+            print(f"!! [文件处理错误] 处理 {filepath.name} 时出错: {e}")
+            traceback.print_exc()
+async def main():
+    print("DEBUG: Entered the main() async function...") # <--- 添加这一行
+    global app_controller, candidate_id_counter
+    app_controller = AppController()
+    
+    # === v20.0 升级点 ===: 创建收件箱目录
+    IPC_DIR.mkdir(exist_ok=True)
+    INBOX_DIR.mkdir(exist_ok=True)
+    
+    os.system('cls' if os.name == 'nt' else 'clear')
+    print("="*10 + " AI 招聘助理 v20.0 - 高通量并发版 " + "="*10)
+    print(">> 系统启动：正在初始化...")
+    print("-" * 70)
+
+    if not WATCHDOG_AVAILABLE:
+        input("!! [严重错误] watchdog 库未安装！请运行 'pip install watchdog' 后重试。"); sys.exit(1)
+        
+    if not setup_api() or not await load_active_jd_from_notion_async():
+        input("系统核心初始化失败，请检查网络或配置后重试。按回车退出。"); sys.exit(1)
+
+    await setup_qdrant_async()
+    
+    start_id = await get_current_max_total_id_async()
+    candidate_id_counter = AsyncSafeCounter(start_id=start_id)
+    
+    # 可以根据您的CPU核心数调整，8个对于大部分网络IO密集型任务来说足够了
+    NUM_WORKERS = 8 
+    worker_tasks = [asyncio.create_task(consumer_worker_async(task_queue, candidate_id_counter)) for _ in range(NUM_WORKERS)]
+    print(f"\n>> [系统] 已启动 {NUM_WORKERS} 个后台异步分析任务...")
+
+    # === v20.0 升级点 ===: 启动新的文件处理器
+    event_handler = InboxHandler(asyncio.get_running_loop(), task_queue)
+    observer = Observer()
+    observer.schedule(event_handler, str(INBOX_DIR), recursive=False)
+    observer.start()
+
+    print("\n" + "="*70)
+    print("  [系统就绪] 后台服务已启动，正在通过 Watchdog 监听收件箱...")
+    print(f"  - 监听目录: {INBOX_DIR}")
+    print("  - 请使用新的快捷键命令将简历（文本或图片）直接存入此目录。")
+    print("\n  按 Ctrl+C 即可安全退出程序。")
+    print("="*70)
+
+    try:
+        while not app_controller.should_exit:
+            await asyncio.sleep(1)
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        app_controller.trigger_exit()
+    finally:
+        print("\n>> AI 招聘助理正在关闭...")
+        observer.stop()
+        observer.join()
+        
+        await task_queue.join()
+        for task in worker_tasks: task.cancel()
+        await asyncio.gather(*worker_tasks, return_exceptions=True)
+        
+        await print_final_summary()
+        if QDRANT_CLIENT: await QDRANT_CLIENT.close()
+        print("✅ AI 招聘助理已安全关闭。")
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\n程序被强制退出。")
